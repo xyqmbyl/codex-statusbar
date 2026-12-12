@@ -1,8 +1,8 @@
 /*
  * Codex 底部数据统计条 —— 页面端覆盖层（由 codex-statusbar.mjs 通过 CDP 注入）
  *
- * 移植自 zcode-statusbar 的 overlay.js（ZCode 版，https://github.com/xyqmbyl/zcode-statusbar），
- * 摆放算法、自愈机制、悬浮「会话统计」面板全部保持一致；数据源换成 Codex（真实 rollout usage），
+ * 移植自 E:\ZCode\zcode-statusbar\overlay.js（ZCode 版），摆放算法、自愈机制、
+ * 悬浮「会话统计」面板全部保持一致；数据源换成 Codex（真实 rollout usage），
  * 条上「累计 tok/s」换成 Codex 更需要的「上下文占用」——数字仍全部由注入器
  * 从 state_5.sqlite / thread_history_1.sqlite / rollout jsonl 算好推过来，
  * 页面侧只负责画，不自己查任何数据。
@@ -10,9 +10,8 @@
  * 设计约束（为了「一直适配」）：
  *   1. 不依赖 Codex app 的 DOM 结构：只把自己挂到 document.body 的同级位置，
  *      不插进 React 的根节点，因此不会被 React 的 diff 清掉，也不会破坏布局。
- *   2. 不依赖 app 的 hash 类名/选择器。结构探测只有两类：「哪个元素可编辑」
- *      （textarea / [contenteditable]），以及 codex-bg 已验证稳定的
- *      [data-composer-surface-variant]（输入框容器属性）作为兜底锚点。
+ *   2. 直接量当前聊天的 [data-composer-surface-variant] 卡片，不依赖 hash 类名；
+ *      旧版没有这个属性时才从可编辑元素往上找。
  *   3. 不依赖打包后的 chunk 文件名。
  *   4. position: fixed —— app 改布局也不影响它。
  *   5. pointer-events: none —— 永远不会挡住 app 自己的按钮。
@@ -112,7 +111,7 @@
 (function () {
   "use strict";
 
-  var VERSION = 7;
+  var VERSION = 9;
   if (window.__codexSB && window.__codexSB.version === VERSION) return;
   /* 页面上可能还挂着更早的版本（比如注入器刚升级、页面还没刷新）。
      它的定时器会继续和我们抢着改样式，所以先让它自己清理干净再装新版本。 */
@@ -277,10 +276,52 @@
     return !(a === 0);
   }
 
+  /* v9（2026-12-12）：侧边聊天（右侧面板）打开时，页面上会同时存在**两个**
+     data-composer-placement=thread 的输入框——主会话一个、侧边聊天一个。
+     老版本按「谁的底边离窗口底更近」选一个，两个输入框各自坐在自己的贴底
+     footer 里，reserveRoom 一给当选的那个垫内边距、它就抬高 28px 让出「更近」
+     的位置，下一拍另一个又赢了 → 内边距在两个 footer 之间来回搬，两个输入框
+     以守护进程推送节奏（~1.2s）轮流上下跳，就是用户报的「输入框一直抖动」。
+     修法：选输入框要有确定性，不能每拍重猜。Codex 自己给每块区域打了
+     data-app-shell-focus-area=main|right-panel（实测主区/右侧面板各自的 composer
+     链上都能 closest 到它，与焦点无关，是区域标签），统计条只认主会话那一个；
+     主区探不到（属性改名等）才退回老逻辑，最多多宽优先。 */
+  function composerMainArea(el) {
+    try {
+      var fa = el.closest("[data-app-shell-focus-area]");
+      if (!fa) return true;   // 属性不在了别误伤：当主区看，退化为老行为
+      return fa.getAttribute("data-app-shell-focus-area") === "main";
+    } catch (e) { return true; }
+  }
+
   function composerBox() {
     var eds, best = null, i;
+    // Codex marks the complete card. Its transparent ancestors may share its bottom
+    // all the way to the pinned footer; their bounds are not the card's bounds.
+    var surfaces = document.querySelectorAll('[data-composer-surface-variant]');
+    if (surfaces.length) {
+      var pickMain = null, pickOther = null;
+      for (var surface of surfaces) {
+        var placement = surface.closest('[data-composer-placement]');
+        if (placement && placement.getAttribute('data-composer-placement') !== 'thread') continue;
+        var rect = surface.getBoundingClientRect();
+        if (rect.width < 60 || rect.height < 6 || rect.bottom <= 0 || rect.top >= vhNow() ||
+            rect.right <= 0 || rect.left >= window.innerWidth) continue;
+        if (surface.closest('[hidden],[inert],[aria-hidden="true"]') ||
+            (surface.checkVisibility && !surface.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))) continue;
+        // 不在当前活动页的输入框（Codex 自己的判据）直接排除
+        if (surface.closest('[data-app-shell-active-page="false"]')) continue;
+        var cand = { bottom: rect.bottom, right: rect.right, surface: surface, width: rect.width };
+        if (composerMainArea(surface)) {
+          if (!pickMain || cand.bottom > pickMain.bottom) pickMain = cand;
+        } else if (!pickOther || cand.bottom > pickOther.bottom) {
+          pickOther = cand;
+        }
+      }
+      return pickMain || pickOther;
+    }
     try {
-      eds = document.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""],[data-composer-surface-variant]');
+      eds = document.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""]');
     } catch (e) { return null; }
     for (i = 0; i < eds.length; i++) {
       var e = eds[i], r, vh;
@@ -375,11 +416,11 @@
        所以放宽到 8 仍然不会误选卡片本身，另外还显式排掉「画了底的卡片」。
      选错的代价由 reserveRoom 里的 space2 自检兜底（量的是真空隙，不是代理量）。 */
   var PIN_TOL = 8;
-  function findComposerWrap(cb) {
+  function findComposerWrap(cb, surface) {
     var eds, i, vh = window.innerHeight || 0;
     var budget = (cb === null || cb === undefined) ? 0 : (vh - cb) + 220;
     try {
-      eds = document.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""],[data-composer-surface-variant]');
+      eds = surface ? [surface] : document.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""]');
     } catch (e) { return null; }
     for (i = 0; i < eds.length; i++) {
       var e = eds[i], r;
@@ -402,12 +443,12 @@
     return null;
   }
 
-  function reserveRoom(el, cb) {
+  function reserveRoom(cb, surface) {
     // Codex 保留切换前的聊天 DOM；旧包裹层仍 connected，但已经没有可见布局。
     // 先归还旧层的内边距，再为当前可见的输入框重新选层，避免统计条永久隐藏。
     if (hostEl) {
       var hostRect = hostEl.getBoundingClientRect();
-      if (!document.body.contains(hostEl) || !hostRect.width || !hostRect.height) releaseRoom();
+      if (!document.body.contains(hostEl) || !hostRect.width || !hostRect.height || (surface && !hostEl.contains(surface))) releaseRoom();
     }
     // 输入框不在窗口底部（设置页、终端面板展开、分栏）→ 没有可腾的空隙，一律还原
     var vh = vhNow();
@@ -421,7 +462,7 @@
       rejectedEl = null; rejectedAt = null;
     }
     if (!hostEl) {
-      var w = findComposerWrap(cb);
+      var w = findComposerWrap(cb, surface);
       if (!w) return;                       // 没找到就别乱改，layout() 会走收字号那条路
       if (w === rejectedEl) return;         // 这层试过、没用 → 交给 layout() 走「藏起来」
       hostEl = w;
@@ -453,13 +494,8 @@
     if (Math.abs(now - target) > 0.5) {
       hostEl.style.paddingBottom = target + "px";
       hostTouched = true;
-      /* 自检（v18 加、v20 改成量空隙）：写完内边距，底下必须真的多出一块放得下条的空隙。
-         Codex 页面里有两个可编辑元素（主 composer + 它内部的次级输入框），composerBox()
-         跨编辑器取最大底边 —— 次级输入框的祖先链不走我们垫的这一层，会把量出来的空隙
-         拉回原值，自检被它骗过去 → 好好的垫层被否决，条永远出不来（Codex 实测踩坑）。
-         所以这里只量「被垫这一层的最后一个子元素」的底边 —— 那就是输入框卡片真实落到的
-         地方，window 底减它就是真实空隙，别的编辑器污染不到。 */
-      var b2el = hostEl.lastElementChild;
+      // Check the same card that layout will use, even if the footer has other children.
+      var b2el = surface || hostEl.lastElementChild;
       var b2r = null;
       try { b2r = b2el ? b2el.getBoundingClientRect() : null; } catch (e) { b2r = null; }
       var need = GAP + Math.ceil(BASE_FS * 1.15) + MIN_BOTTOM;
@@ -572,10 +608,10 @@
     var vh = vhNow(), vw = window.innerWidth || 0;
     // 欢迎页 / 项目列表 / 新建任务页：输入框在窗口中间，没有「输入框正下方」这条位置，
     // 藏掉整条，顺手把之前为它腾的空隙还回去（v11）。判据只看输入框贴不贴底。
-    if (!composerAnchored()) { setHidden(el, true); releaseRoom(); return; }
+    var box0 = composerBox();
+    if (!box0 || !vh || vh - box0.bottom > BOTTOM_ZONE) { setHidden(el, true); releaseRoom(); return; }
     setHidden(el, false);
-    var box0 = composerBox();          // 先按「还没抬过」的位置量
-    reserveRoom(el, box0 ? box0.bottom : null);   // 再腾地方
+    reserveRoom(box0.bottom, box0.surface);
     var box = composerBox();           // 腾完重新量，用新位置算字号和摆位
     var fs = BASE_FS, h = Math.ceil(fs * 1.15);
     var bottomPx = BAR_BOTTOM, rightPx = MIN_RIGHT;
